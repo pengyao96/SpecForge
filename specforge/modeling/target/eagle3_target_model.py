@@ -5,6 +5,7 @@ from typing import List, Optional
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from sglang.bench_one_batch import add_multimodal_inputs, init_mm_embedding_cache
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
@@ -283,6 +284,7 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
             server_args=server_args,
             nccl_port=None,
         )
+        init_mm_embedding_cache()
         wrap_eagle3_logits_processors_in_module(
             model_runner.model, return_full_logits=False
         )
@@ -381,6 +383,8 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        pixel_values: Optional[List] = None,
+        image_grid_thw: Optional[List] = None,
         return_last_hidden_states: bool = False,
         return_logits: bool = True,
     ):
@@ -391,20 +395,31 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
             input_ids = torch.split(input_ids, 1, dim=0)
             attention_mask = torch.split(attention_mask, 1, dim=0)
             loss_mask = torch.split(loss_mask, 1, dim=0)
-
-        for idx, (input_id_, attention_mask_, loss_mask_) in enumerate(
+        
+        if pixel_values is None:
+            pixel_values = (None, )
+            image_grid_thw = (None, )
+        for idx, (input_id_, attention_mask_, loss_mask_, pixel_values_, image_grid_thw_) in enumerate(
             zip(
                 input_ids,
                 attention_mask,
                 loss_mask,
+                pixel_values,
+                image_grid_thw
             )
         ):
+            input_id_, attention_mask_, loss_mask_ = \
+                input_id_.cuda(non_blocking=True), attention_mask_.cuda(non_blocking=True), loss_mask_.cuda(non_blocking=True)
             req = Req(
                 rid=str(idx),
                 origin_input_text="",
                 origin_input_ids=input_id_.view(-1).tolist(),
                 sampling_params=sampling_params,
             )
+            # add multimodal inputs
+            if pixel_values_ is not None:
+                pixel_values_, image_grid_thw_ = pixel_values_.cuda(non_blocking=True), image_grid_thw_.cuda(non_blocking=True)
+                add_multimodal_inputs(req, pixel_values_, image_grid_thw_)
             req.fill_ids = req.origin_input_ids
             req.extend_input_len = len(req.fill_ids) - len(req.prefix_indices)
             req.logprob_start_len = len(req.origin_input_ids) - 1

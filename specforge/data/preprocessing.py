@@ -41,7 +41,7 @@ except ImportError:
 
 from specforge.utils import padding
 
-from .parse import GeneralParser, HarmonyParser, ThinkingParser
+from .parse import GeneralParser, HarmonyParser, ThinkingParser, DotsVLM2_GeneralParser
 from .template import TEMPLATE_REGISTRY, ChatTemplate
 
 # define a type called conversation
@@ -141,6 +141,8 @@ def preprocess_conversations(
 
     if chat_template.parser_type == "general":
         parser = GeneralParser(tokenizer, chat_template)
+    elif chat_template.parser_type == "dots.vlm2":
+        parser = DotsVLM2_GeneralParser(tokenizer, chat_template)
     elif chat_template.parser_type == "thinking":
         parser = ThinkingParser(tokenizer, chat_template)
     elif chat_template.parser_type == "openai-harmony":
@@ -164,6 +166,104 @@ def preprocess_conversations(
         results["attention_mask"].append(torch.ones_like(loss_mask)[None, :])
     return results
 
+
+def preprocess_dots_vlm2_conversations(
+    processor: ImageProcessingMixin,
+    examples: List[Conversation],
+    chat_template: ChatTemplate,
+    max_length: int = 2048,
+) -> Dict[str, List[torch.Tensor]]:
+    """
+    Preprocess a batch of ShareGPT style conversations.
+
+    Args:
+        processor: The image processor to use for processing images.
+        examples: A list of examples, where each example is a dictionary containing:
+            - image: The image in the conversation.
+            - conversations: A list of conversations, where each conversation is a list of messages.
+        chat_template: The chat template to use for formatting the conversations.
+        max_length: The maximum length of the tokenized input.
+
+    Returns:
+        A dictionary containing:
+            - input_ids: List of tokenized input IDs.
+            - loss_mask: List of loss masks indicating which tokens should contribute to the loss.
+            - attention_mask: List of attention masks.
+            - pixel_values: List of pixel values for images in the examples.
+            - image_grid_thw: List of image grid tensors.
+    """
+    # prepare result
+    results = {
+        "input_ids": [],
+        "loss_mask": [],
+        "attention_mask": [],
+        "pixel_values": [],
+        "image_grid_thw": [],
+    }
+
+    def del_none_key(messages):
+        if isinstance(messages, list):
+            for m in messages:
+                del_none_key(m)
+        else:
+            record = []
+            for k, v in messages.items():
+                if v is None:
+                    record.append(k)
+            for k in record:
+                del messages[k]
+
+    for i, source in enumerate(examples["conversations"]):
+        # system
+        del_none_key(source[0]['content'])
+        messages = [{"role": "system", "content": source[0]['content'][0]['text']}]
+        # user & assistant
+        for convs in source[1:]:
+            del_none_key(convs['content'])
+        messages.extend(source[1:])
+        try:
+            conversation = processor.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=False,
+            )
+
+            image_inputs, video_inputs = process_vision_info(messages)
+            encoding = processor(
+                text=[conversation],
+                images=image_inputs,
+                videos=video_inputs,
+                padding=True,
+                truncation=False,
+                return_tensors="pt",
+                return_offsets_mapping=True,
+                add_special_tokens=False,
+            )
+            # 越界跳过
+            if encoding.input_ids.size(-1) > max_length:
+                continue
+        except:
+            continue
+        input_ids = encoding.input_ids[0]
+        offsets = encoding.offset_mapping[0]
+        pixel_values = encoding.pixel_values
+        image_grid_thw = encoding.image_grid_thw
+
+        # get conversation with image info for loss mask generation
+        decoded_conversation = processor.tokenizer.decode(
+            encoding.input_ids[0], skip_special_tokens=False
+        )
+
+        # Apply loss mask
+        loss_mask = _apply_loss_mask_from_chat_template(
+            decoded_conversation, offsets, chat_template
+        )
+        results["input_ids"].append(input_ids[None, :])
+        results["loss_mask"].append(loss_mask[None, :])
+        results["attention_mask"].append(torch.ones_like(loss_mask)[None, :])
+        results["pixel_values"].append(pixel_values)
+        results["image_grid_thw"].append(image_grid_thw)
+    return results
 
 def preprocess_vlm_conversations(
     processor: ImageProcessingMixin,
@@ -341,12 +441,20 @@ def build_eagle3_dataset(
     def preprocess_function(examples):
         # Handle different dataset formats
         if is_vlm:
-            processed = preprocess_vlm_conversations(
-                processor,
-                examples,
-                template,
-                max_length,
-            )
+            if chat_template == "dots.vlm2":
+                processed = preprocess_dots_vlm2_conversations(
+                    processor,
+                    examples,
+                    template,
+                    max_length,
+                )
+            else:
+                processed = preprocess_vlm_conversations(
+                    processor,
+                    examples,
+                    template,
+                    max_length,
+                )
         elif is_preformatted:
             # Handle pre-formatted text (should be in "text" column)
             if "text" not in examples:
@@ -398,10 +506,10 @@ def build_eagle3_dataset(
     # adjust batch size based on dataset type
     if is_vlm:
         batch_size = (
-            200  # reduce batch size for VLM datasets to avoid PyArrow offset overflow
+            16  # reduce batch size for VLM datasets to avoid PyArrow offset overflow
         )
     else:
-        batch_size = 1000  # default for conversations
+        batch_size = 128  # default for conversations
     dataset = dataset.map(
         preprocess_function,
         batched=True,
@@ -430,6 +538,18 @@ def list_local_files(path, suffixes=[".ckpt"]):
     for suffix in suffixes:
         datapaths = [f_name for f_name in datapaths if f_name.endswith(suffix)]
     return datapaths
+
+# def list_local_files(path, suffixes=[".ckpt"]):
+#     datapaths = []
+#     for split_path in os.listdir(path):
+#         a_split_path = os.path.join(path, split_path)
+#         for id_path in os.listdir(a_split_path):
+#             a_file_path = os.path.join(a_split_path, id_path)
+#             for file in os.listdir(a_file_path):
+#                 for suffix in suffixes:
+#                     if file.endswith(suffix):
+#                         datapaths.append(os.path.join(a_file_path, file))
+#     return datapaths
 
 
 class OfflineEagle3Dataset(torch.utils.data.Dataset):

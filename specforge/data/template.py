@@ -87,6 +87,17 @@ TEMPLATE_REGISTRY = TemplateRegistry()
 
 # Register the common template here
 TEMPLATE_REGISTRY.register(
+    name="dots.vlm2",
+    template=ChatTemplate(
+        assistant_header="<|endofuser|><|assistant|>",
+        user_header="<|endofassistant|><|user|>",
+        system_prompt="",
+        end_of_turn_token="",
+        parser_type = "dots.vlm2"
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
     name="llama3",
     template=ChatTemplate(
         assistant_header="<|start_header_id|>assistant<|end_header_id|>\n\n",

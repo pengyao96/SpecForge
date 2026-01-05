@@ -35,7 +35,12 @@ torchrun --nproc_per_node=8 \
 import argparse
 import gc
 import hashlib
+import logging
+logging.getLogger("sglang.srt.utils.common").setLevel(logging.ERROR)
 import os
+import sys
+sys.path.insert(0, os.getcwd())
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -77,6 +82,8 @@ def parse_args():
     model_group.add_argument(
         "--is-vlm", action="store_true", help="Whether the target model is a VLM"
     )
+    model_group.add_argument("--min-pixels", type=int, default=3136)
+    model_group.add_argument("--max-pixels", type=int, default=50176)
     model_group.add_argument("--enable-aux-hidden-states", action="store_true")
     model_group.add_argument("--aux-hidden-states-layers", type=str, default=None)
 
@@ -108,7 +115,7 @@ def parse_args():
     others_group.add_argument(
         "--dist-timeout",
         type=int,
-        default=2000,
+        default=999999,
         help="Timeout for collective communication in minutes, default to 2000 so that it does not go timeout",
     )
     others_group.add_argument(
@@ -178,10 +185,24 @@ def build_target_model(
             **target_model_kwargs,
         )
     # Set auxiliary hidden states layers if specified
-    target_model.set_aux_hidden_states_layers(args.aux_hidden_states_layers)
+    if args.enable_aux_hidden_states:
+        if args.aux_hidden_states_layers is not None:
+            args.aux_hidden_states_layers = [int(x) for x in args.aux_hidden_states_layers.split(",")]
+        else:
+            if hasattr(model_config, "num_hidden_layers"):
+                num_layers = model_config.num_hidden_layers
+            else:
+                raise ValueError(
+                    f"config {model_config} does not have num_hidden_layers or text_config.num_hidden_layers"
+                )
+            # in sglang, when we do set_eagle3_layers_to_capture, we will add 1 to the layer index
+            args.aux_hidden_states_layers = [2 - 1, num_layers // 2 - 1, num_layers - 3 - 1,]
+            assert (len(args.aux_hidden_states_layers) == 3), "aux_hidden_states_layers is expected to be 3 layers"
+            print_with_rank(f"Capturing Aux hidden states layers: {args.aux_hidden_states_layers}, num_layers: {num_layers}")
+        target_model.set_aux_hidden_states_layers(args.aux_hidden_states_layers)
 
     if args.is_vlm:
-        processor = AutoProcessor.from_pretrained(args.target_model_path)
+        processor = AutoProcessor.from_pretrained(args.target_model_path, min_pixels=args.min_pixels, max_pixels=args.max_pixels)
     else:
         processor = None
 
@@ -205,6 +226,7 @@ class HiddenStatesGenerator:
         num_io_threads: int = 4,
         io_queue_size: int = 50,
         file_group_size: int = 2000,
+        image_pad_id: Optional[int] = None
     ):
         """
         Args:
@@ -221,6 +243,7 @@ class HiddenStatesGenerator:
         self.num_io_threads = num_io_threads
         self.io_queue_size = io_queue_size
         self.file_group_size = file_group_size
+        self.image_pad_id = image_pad_id
 
         # progress bar should only shown on TP rank = 0
         self.show_progress = dist.get_rank(get_tp_group()) == 0
@@ -445,6 +468,17 @@ class HiddenStatesGenerator:
                 "attention_mask": batch["attention_mask"][valid_indices_in_batch],
                 "loss_mask": batch["loss_mask"][valid_indices_in_batch],
             }
+            # 如果带图，根据input_id中<img>的token出现次数判断图像数量
+            if "pixel_values" in batch:
+                grid_thw_num = (batch["input_ids"] == torch.tensor(self.image_pad_id)).sum(-1).tolist()
+                batch["image_grid_thw"] = torch.split(batch["image_grid_thw"], grid_thw_num, dim=0)
+
+                img_token_nums = [int(grid.prod(-1).sum()) for grid in batch["image_grid_thw"]]
+                batch["pixel_values"] = torch.split(batch["pixel_values"], img_token_nums, dim=0)
+
+                filtered_batch["image_grid_thw"] = [batch["image_grid_thw"][valid_id] for valid_id in valid_indices_in_batch]
+                filtered_batch["pixel_values"] =  [batch["pixel_values"][valid_id] for valid_id in valid_indices_in_batch]
+       
             del batch
             if num_valid == 0:
                 # Data has already been generated, no sample processing, update progress bar.
@@ -460,17 +494,12 @@ class HiddenStatesGenerator:
                     )
                 continue
 
-            filtered_batch_gpu = {
-                k: v.cuda(non_blocking=True) for k, v in filtered_batch.items()
-            }
-
             _, _, aux_hidden_states_list, last_hidden_states_list = self.model.extend(
-                **filtered_batch_gpu,
+                **filtered_batch,
                 return_last_hidden_states=True,
                 return_logits=False,
             )
 
-            del filtered_batch_gpu
 
             if is_tp_rank_0():
                 for i, (
@@ -540,10 +569,12 @@ class HiddenStatesGenerator:
 
 def main():
     args = parse_args()
-    if args.aux_hidden_states_layers is not None:
-        args.aux_hidden_states_layers = [
-            int(x) for x in args.aux_hidden_states_layers.split(",")
-        ]
+    # 自定义dots processor
+    if args.chat_template == "dots.vlm2":
+        sys.path.insert(0, args.target_model_path)
+        from configuration_dots_vlm2 import DotsVLProcessor
+        # <|img|><|imgpad|><|endofimg|> # <151660, 151659, 151661>
+        IMGPAD = "<|imgpad|>"
 
     # Initialize distributed environment (TP + DP)
     init_distributed(timeout=args.dist_timeout, tp_size=args.tp_size)
@@ -574,7 +605,9 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(
         args.target_model_path, trust_remote_code=True
     )
-    cache_params_string = f"{args.data_path}-{args.max_length}-{args.chat_template}-{args.target_model_path}-{args.num_samples}-{args.is_preformatted}"
+    args.image_pad_id = tokenizer(IMGPAD).input_ids if args.chat_template == "dots.vlm2" else None
+    
+    cache_params_string = f"{args.data_path}-{args.max_length}-{args.chat_template}-{args.target_model_path}"
     cache_key = hashlib.md5(cache_params_string.encode()).hexdigest()
 
     # Preprocess on complete, un-sharded dataset
@@ -639,6 +672,7 @@ def main():
             num_io_threads=args.num_io_threads,
             io_queue_size=args.io_queue_size,
             file_group_size=args.file_group_size,
+            image_pad_id = args.image_pad_id,
             # Other params like io_queue_size can also be added to argparse
         ) as hidden_states_generator:
 

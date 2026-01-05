@@ -158,8 +158,13 @@ def wrap_eagle3_logits_processors_in_module(
     """
     This function will wrap the SGLang's original logits processor with the modified one for EAGLE3.
     """
-    for name, submodule in module.named_modules():
-        if isinstance(submodule, LogitsProcessor):
-            wrapped = LogitsProcessorForEAGLE3(submodule, return_full_logits)
-            setattr(module, name, wrapped)
-            print(f"wrapped {name} with LogitsProcessorForEAGLE3")
+ 
+    try:
+        for name, submodule in module.named_modules():
+            if isinstance(submodule, LogitsProcessor):
+                wrapped = LogitsProcessorForEAGLE3(submodule, return_full_logits)
+                setattr(module, name, wrapped)
+                print(f"wrapped {name} with LogitsProcessorForEAGLE3")
+    except:
+        # vlm模型 language_model被修改会报错，绕过
+        module.language_model.logits_processor = LogitsProcessorForEAGLE3(submodule, return_full_logits)
